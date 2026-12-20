@@ -97,4 +97,31 @@ else:
             log.info("إشارة التحويل وصلت — بشغّل polling في نفس العملية")
             break
 
-mod.main()
+if os.getenv("CG_DRYRUN") == "1":
+    # تجربة دخول الحلقة من غير polling حقيقي: بنركّب تطبيق وهمي ونتأكد إن الكود
+    # بيوصل لبداية polling بالاسم الصح (main_loop) وبعدها بيخرج بنظافة.
+    log.info("DRYRUN: بنجرّب دخول الحلقة من غير polling حقيقي")
+
+    class _FakeUpdater:
+        async def start_polling(self, **kwargs):
+            log.info("DRYRUN: وصلنا لبداية polling — الحلقة اشتغلت وبعدها بنخرج")
+            raise SystemExit(0)
+
+    class _FakeApp:
+        bot = None
+        updater = _FakeUpdater()
+
+        async def initialize(self):
+            return None
+
+        async def start(self):
+            return None
+
+    mod.build_application = lambda: _FakeApp()
+    mod.delete_flusher = lambda bot: asyncio.sleep(0)
+    mod.info_watch_loop = lambda bot: asyncio.sleep(0)
+    asyncio.run(mod.main_loop())
+    log.info("DRYRUN: خلصت التجربة بنجاح")
+    raise SystemExit(0)
+
+asyncio.run(mod.main_loop())
