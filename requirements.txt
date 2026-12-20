@@ -1,1 +1,2 @@
-# no external dependencies (standard library only)
+python-telegram-bot>=22.8
+psycopg2-binary>=2.9
