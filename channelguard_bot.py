@@ -1382,47 +1382,109 @@ LOCK_ALIASES = {
 LOCK_LABELS = dict(LOCK_TYPES)
 LOCK_COMMANDS = {"lock", "unlock", "locks", "lockdown", "unlockdown", "lockall", "unlockall"}
 
+# عبارات عربية كاملة بتتطابق قبل تقسيم الكلام لكلمات (عشان «الرسائل الصوتية» تبقى
+# صوتية مش «رسائل» + «صوتية»). الأطول بياخد الأولوية.
+LOCK_PHRASES = {
+    "الرسائل الصوتية": "voice", "رسائل صوتيه": "voice", "الرسائل الصوتيه": "voice",
+    "رسائل صوتيه": "voice", "رسالة صوتية": "voice", "رساله صوتيه": "voice",
+    "الفيديو الدائري": "video_note", "فيديو دائري": "video_note", "الفديو الدائري": "video_note",
+    "الستيكرات": "sticker", "ستيكرات": "sticker", "الملصقات": "sticker", "ملصقات": "sticker",
+    "الانيميشن": "animation", "انيميشن": "animation",
+    "الصور": "photo", "صور": "photo",
+    "الفيديو": "video", "فديو": "video", "فيديو": "video",
+    "الملفات": "document", "ملفات": "document",
+    "الصوتيات": "audio", "صوتيات": "audio",
+    "النصوص": "text", "نصوص": "text",
+    "الرسائل": "text", "رسائل": "text",
+    "الكل": "all", "كل": "all",
+}
+# كلمات زيادة مبتتحسبش نوع — بتتشال من الأمر
+LOCK_FILLER = {"و", "او", "أو", "كمان", "بس", "دلوقتي", "من", "فضلك", "لو", "سمحت"}
+
 
 def lock_help_text() -> str:
-    rows = [f"• {label} — {key}" for key, label in LOCK_TYPES]
-    return ("🔐 أوامر الأقفال من جوه القناة:\n\n"
-            "/lock <النوع> — يقفل النوع\n"
-            "/unlock <النوع> — يفتح النوع\n"
-            "/lock all — يقفل كل الأنواع\n"
-            "/unlock all — يفتح كل الأنواع\n"
-            "/lockdown — قفل كامل للقناة (كل حاجة بتتمسح)\n"
-            "/unlockdown — يوقف القفل الكامل\n"
-            "/locks — يعرض حالة كل الأقفال\n\n"
-            "الأنواع:\n" + "\n".join(rows) + "\n\n"
-            "ممكن تكتب أكتر من نوع ورا بعض: /lock photo,sticker\n"
-            "التنفيذ بيتم بعد ما مالك القناة يأكّد بزرار.")
+    return ("🔐 أوامر الأقفال من جوه القناة\n\n"
+            "اكتب بالعربي عادي، من غير سلاش:\n"
+            "• قفل الصور / فتح الصور\n"
+            "• قفل الفيديو / فتح الفيديو\n"
+            "• قفل الستيكرات (أو الملصقات) / فتح الستيكرات\n"
+            "• قفل الفيديو الدائري / فتح الفيديو الدائري\n"
+            "• قفل الملفات / فتح الملفات\n"
+            "• قفل الرسائل الصوتية / فتح الرسائل الصوتية\n"
+            "• قفل الصوتيات / فتح الصوتيات\n"
+            "• قفل النصوص / فتح النصوص\n"
+            "• قفل الكل / فتح الكل\n\n"
+            "أكتر من نوع مرة واحدة: قفل الصور والستيكرات\n"
+            "أوامر السلاش شغالة برضه: /lock photo /unlock photo /locks /lockdown /unlockdown\n"
+            "التنفيذ بيتم بعد ما مالك القناة يأكد بزرار.")
 
 
 def parse_channel_command(text: str):
-    """يرجع (command, rest) لو النص أمر أقفال، وإلا None."""
+    """يرجع (command, rest) لو النص أمر أقفال، وإلا None.
+
+    بيفهم حاجتين: العربي العادي («قفل الصور» / «فتح الصور») وأوامر السلاش.
+    العربي مبيمسكش أي رسالة إلا لو النوع اللي فيها مفهوم — عشان بوست عادي
+    زي «قفل القناة مؤقتاً» ميتعاملش كأمر ويتشالش من القناة.
+    """
     t = (text or "").strip()
-    if not t.startswith("/"):
+    if not t:
         return None
-    head, _, rest = t[1:].partition(" ")
-    cmd = head.split("@", 1)[0].strip().lower()
-    if cmd not in LOCK_COMMANDS:
+    if t.startswith("/"):
+        head, _, rest = t[1:].partition(" ")
+        cmd = head.split("@", 1)[0].strip().lower()
+        if cmd not in LOCK_COMMANDS:
+            return None
+        return cmd, rest.strip()
+    first, _, rest = t.partition(" ")
+    verb = first.strip()
+    if verb in ("قفل", "اقفل", "أقفل", "اقفلي", "أقفلي"):
+        mode = "lock"
+    elif verb in ("فتح", "افتح", "أفتح", "افتحي"):
+        mode = "unlock"
+    else:
         return None
-    return cmd, rest.strip()
+    keys, unknown = parse_lock_keys(rest)
+    if not keys or unknown:
+        return None  # مش أمر واضح: نسيبه منشور عادي
+    return mode, rest.strip()
 
 
 def parse_lock_keys(arg: str):
-    """يرجع (keys, unknown)."""
-    raw = (arg or "").replace("،", ",").replace("+", ",")
-    parts = [p for chunk in raw.split(",") for p in chunk.split()]
-    keys, unknown = [], []
-    for p in parts:
-        k = LOCK_ALIASES.get(p.strip().lower())
+    """يرجع (keys, unknown) — بيفهم العربي بأشكاله والإنجليزي."""
+    s = " " + (arg or "").strip() + " "
+    for ch in ("،", ",", "+"):
+        s = s.replace(ch, " ")
+    s = s.replace(" و", " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    keys: List[str] = []
+    unknown: List[str] = []
+    for phrase in sorted(LOCK_PHRASES, key=len, reverse=True):
+        if phrase in s:
+            k = LOCK_PHRASES[phrase]
+            if k not in keys:
+                keys.append(k)
+            s = s.replace(phrase, " ")
+    for w in s.split():
+        w = w.strip()
+        if not w:
+            continue
+        k = LOCK_ALIASES.get(w.lower())
+        if not k and w.startswith("ال"):
+            k = LOCK_ALIASES.get(w[2:].lower())
         if k:
             if k not in keys:
                 keys.append(k)
-        elif p.strip():
-            unknown.append(p.strip())
+        elif w in LOCK_FILLER:
+            continue
+        else:
+            unknown.append(w)
     return keys, unknown
+
+
+def _lock_order(keys: List[str]) -> List[str]:
+    """ترتيب الأنواع زي ما هي معروضة في البوت (مش ترتيب اللي كتبه)."""
+    order = list(DEFAULT_LOCKS.keys())
+    return [k for k in order if k in keys]
 
 
 def locks_status_text(chat_id: int) -> str:
@@ -1449,7 +1511,7 @@ def apply_lock_op(chat_id: int, mode: str, keys: List[str]) -> str:
         save_data(DATA)
         return "تم الفتح ✅ — القفل الكامل"
     value = (mode == "lock")
-    targets = list(DEFAULT_LOCKS.keys()) if "all" in keys else [k for k in keys if k in DEFAULT_LOCKS]
+    targets = list(DEFAULT_LOCKS.keys()) if "all" in keys else _lock_order([k for k in keys if k in DEFAULT_LOCKS])
     meta.setdefault("locks", {})
     for k in targets:
         meta["locks"][k] = value
@@ -1463,7 +1525,7 @@ def lock_prompt_text(mode: str, keys: List[str]) -> str:
         return "⛔ قفل كامل للقناة: كل المنشورات هتتمسح لحد ما توقفه.\nللتأكيد اضغط الزرار — مالك القناة بس."
     if mode == "unlockdown":
         return "✅ إيقاف القفل الكامل.\nللتأكيد اضغط الزرار — مالك القناة بس."
-    targets = list(DEFAULT_LOCKS.keys()) if "all" in keys else [k for k in keys if k in DEFAULT_LOCKS]
+    targets = list(DEFAULT_LOCKS.keys()) if "all" in keys else _lock_order([k for k in keys if k in DEFAULT_LOCKS])
     labels = "، ".join(LOCK_LABELS.get(k, k) for k in targets)
     if mode == "lock":
         return f"🔐 قفل: {labels}\nللتأكيد اضغط الزرار — مالك القناة بس."
