@@ -114,7 +114,16 @@ def init():
         return False
     if SVC_URL:
         # وضع الخدمة: مفيش موديلات محلية على سيرفر الإنتاج (الذاكرة 256MB)
-        log.info("NSFW: شغال عبر الخدمة %s | rss=%.0fMB", SVC_URL, _rss())
+        _h = "?"
+        try:
+            import urllib.request as _ur
+            _u = SVC_URL.rsplit("/", 1)[0] + "/health"
+            _t = time.time()
+            with _ur.urlopen(_u, timeout=8) as _r:
+                _h = "HTTP %s في %.2fث" % (getattr(_r, "status", 200), time.time() - _t)
+        except Exception as _e:
+            _h = "فشل: %s: %s" % (type(_e).__name__, _e)
+        log.info("NSFW: شغال عبر الخدمة %s | فحص الصحة=%s | rss=%.0fMB", SVC_URL, _h, _rss())
         return True
     main_ok = _session(MAIN) is not None
     if not LAZY_FAST:
@@ -208,6 +217,25 @@ def _stat(porn, uid, chat):
     _STATS["chat"] = chat
 
 
+def _media(msg):
+    """(file_id, suffix, kind) لأي ميديا فيها صورة، أو None."""
+    if getattr(msg, "photo", None):
+        return msg.photo[-1].file_id, ".jpg", "photo"
+    st = getattr(msg, "sticker", None)
+    if st is not None and not getattr(st, "is_video", False):
+        return st.file_id, ".webp", "sticker"
+    an = getattr(msg, "animation", None)
+    if an is not None:
+        return an.file_id, ".mp4", "animation"
+    vd = getattr(msg, "video", None)
+    if vd is not None:
+        return vd.file_id, ".mp4", "video"
+    doc = getattr(msg, "document", None)
+    if doc is not None and (getattr(doc, "mime_type", "") or "").startswith("image/"):
+        return doc.file_id, ".jpg", "document"
+    return None
+
+
 def _guard():
     global _GUARD
     if _GUARD is None:
@@ -244,7 +272,10 @@ async def _deep_check(bot, msg, owner_id, uid, chat_id, title, file_id):
             try:
                 await bot.delete_message(chat_id, msg.message_id)
             except Exception as e:
-                log.warning("حذف (تأكيد) فشل %s: %s", msg.message_id, e)
+                if "not found" in str(e).lower():
+                    log.info("post %s | اتمسحت بالقفل قبل التأكيد", msg.message_id)
+                else:
+                    log.warning("حذف (تأكيد) فشل %s: %s", msg.message_id, e)
             dem = await _guard().demote(bot, chat_id, uid)
             if owner_id:
                 try:
@@ -282,21 +313,28 @@ async def handle(bot, msg, owner_id=0):
 
     tmp = None
     try:
-        f = await bot.get_file(msg.photo[-1].file_id)
-        tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+        _m = _media(msg)
+        if not _m:
+            return False
+        _fid, _suffix, _kind = _m
+        f = await bot.get_file(_fid)
+        tmp = tempfile.NamedTemporaryFile(suffix=_suffix, delete=False)
         tmp.close()
         await f.download_to_drive(tmp.name)
         if SVC_URL:
-            fid = msg.photo[-1].file_id
+            fid = _fid
             try:
                 obj, secs = await asyncio.to_thread(svc_post, "/fast_id", {"file_id": fid})
             except Exception as e:
+                if _kind in ("video", "animation"):
+                    log.warning("%s: الخدمة مش بتقدر تفحصه (%s) — مش بمسح", _kind, e)
+                    return False
                 await _service_failed(bot, msg, owner_id, chat_id, title, uid, e)
                 return True
             _FAILS["n"] = 0
             fast_score = float(obj.get("score") or 0.0)
             fast_hit = bool(obj.get("verdict"))
-            log.info("fast %.3f | %.2fs | hit=%s", fast_score, secs, fast_hit)
+            log.info("%s fast %.3f | %.2fs | hit=%s", _kind, fast_score, secs, fast_hit)
             if fast_hit:
                 try:
                     await bot.delete_message(chat_id, msg.message_id)
@@ -317,7 +355,10 @@ async def handle(bot, msg, owner_id=0):
             try:
                 await bot.delete_message(chat_id, msg.message_id)
             except Exception as e:
-                log.warning("حذف فشل %s: %s", msg.message_id, e)
+                if "not found" in str(e).lower():
+                    log.info("post %s | اتمسحت بالقفل قبل المسح", msg.message_id)
+                else:
+                    log.warning("حذف فشل %s: %s", msg.message_id, e)
             dem = await g.demote(bot, chat_id, uid)
             log.info("post %s | %.3f | %s | %.2fs | اتمسح | تنزيل: %s", msg.message_id, score, used, secs, dem)
         else:
@@ -356,7 +397,7 @@ def install(mod):
 
     async def _wrapped(update, context):
         msg = getattr(update, "channel_post", None) or getattr(update, "edited_channel_post", None)
-        if msg is not None and getattr(msg, "photo", None):
+        if msg is not None and _media(msg) is not None:
             try:
                 if await handle(context.bot, msg, owner):
                     return
