@@ -149,6 +149,7 @@ DEFAULT_DATA: Dict[str, Any] = {
     "required_subs": [],         # [{chat_id, title, username, invite_link, kind}]
     "counters": {"deleted": 0, "punished": 0},
     "delete_queue": {},          # "chat_id" -> [message_ids] لسه مستنية الحذف (بتتحفظ على القرص)
+    "lock_ops": {},              # "token" -> طلب قفل مستني تأكيد مالك القناة من جوه القناة
 }
 
 
@@ -1347,6 +1348,191 @@ async def deliver_copy(bot, msg, chat_id: int, to_chat_id: int) -> bool:
 
 
 # ============================================================
+# 10ب. أوامر الأقفال من داخل القناة (لمالك القناة فقط)
+# ============================================================
+# تيليجرام ما بيقولش للبوت مين اللي كتب المنشور في القناة (from_user بيكون فاضي
+# في منشورات القنوات)، فمالك القناة بيثبت نفسه بضغطة الزرار: الضغط نفسه جاي من
+# حساب موثّق، والبوت بيقارنه بمالك القناة المربوطة. أي حد تاني بياخد رفض قصير.
+LOCK_ALIASES = {
+    "photo": "photo", "photos": "photo", "image": "photo", "images": "photo",
+    "pic": "photo", "pics": "photo", "صور": "photo", "صورة": "photo", "صوره": "photo",
+    "video": "video", "videos": "video", "فيديو": "video", "فديو": "video",
+    "animation": "animation", "gif": "animation", "gifs": "animation",
+    "انيميشن": "animation", "جيف": "animation",
+    "sticker": "sticker", "stickers": "sticker", "ستيكر": "sticker",
+    "ستيكرات": "sticker", "ملصقات": "sticker",
+    "video_note": "video_note", "videonote": "video_note", "round": "video_note",
+    "دائري": "video_note",
+    "document": "document", "documents": "document", "doc": "document", "docs": "document",
+    "file": "document", "files": "document", "ملفات": "document", "ملف": "document",
+    "voice": "voice", "voice_note": "voice", "صوتية": "voice", "بصمة": "voice",
+    "audio": "audio", "music": "audio", "صوت": "audio", "اغاني": "audio", "أغاني": "audio",
+    "text": "text", "texts": "text", "نص": "text", "نصوص": "text", "رسائل": "text",
+    "all": "all", "everything": "all", "الكل": "all", "كل": "all",
+}
+LOCK_LABELS = dict(LOCK_TYPES)
+LOCK_COMMANDS = {"lock", "unlock", "locks", "lockdown", "unlockdown", "lockall", "unlockall"}
+
+
+def lock_help_text() -> str:
+    rows = [f"• {label} — {key}" for key, label in LOCK_TYPES]
+    return ("🔐 أوامر الأقفال من جوه القناة:\n\n"
+            "/lock <النوع> — يقفل النوع\n"
+            "/unlock <النوع> — يفتح النوع\n"
+            "/lock all — يقفل كل الأنواع\n"
+            "/unlock all — يفتح كل الأنواع\n"
+            "/lockdown — قفل كامل للقناة (كل حاجة بتتمسح)\n"
+            "/unlockdown — يوقف القفل الكامل\n"
+            "/locks — يعرض حالة كل الأقفال\n\n"
+            "الأنواع:\n" + "\n".join(rows) + "\n\n"
+            "ممكن تكتب أكتر من نوع ورا بعض: /lock photo,sticker\n"
+            "التنفيذ بيتم بعد ما مالك القناة يأكّد بزرار.")
+
+
+def parse_channel_command(text: str):
+    """يرجع (command, rest) لو النص أمر أقفال، وإلا None."""
+    t = (text or "").strip()
+    if not t.startswith("/"):
+        return None
+    head, _, rest = t[1:].partition(" ")
+    cmd = head.split("@", 1)[0].strip().lower()
+    if cmd not in LOCK_COMMANDS:
+        return None
+    return cmd, rest.strip()
+
+
+def parse_lock_keys(arg: str):
+    """يرجع (keys, unknown)."""
+    raw = (arg or "").replace("،", ",").replace("+", ",")
+    parts = [p for chunk in raw.split(",") for p in chunk.split()]
+    keys, unknown = [], []
+    for p in parts:
+        k = LOCK_ALIASES.get(p.strip().lower())
+        if k:
+            if k not in keys:
+                keys.append(k)
+        elif p.strip():
+            unknown.append(p.strip())
+    return keys, unknown
+
+
+def locks_status_text(chat_id: int) -> str:
+    locks = get_locks(chat_id)
+    locked = [LOCK_LABELS[k] for k in DEFAULT_LOCKS if locks.get(k)]
+    opened = [LOCK_LABELS[k] for k in DEFAULT_LOCKS if not locks.get(k)]
+    lines = ["🔐 حالة الأقفال في القناة:",
+             "🔒 مقفول: " + ("، ".join(locked) if locked else "مفيش"),
+             "🔓 مفتوح: " + ("، ".join(opened) if opened else "مفيش")]
+    if is_lockdown(chat_id):
+        lines.append("⛔ القفل الكامل: مفعّل — كل المنشورات بتتمسح.")
+    return "\n".join(lines)
+
+
+def apply_lock_op(chat_id: int, mode: str, keys: List[str]) -> str:
+    """ينفّذ الأمر ويرجع نص التأكيد اللي بيتكتب في القناة."""
+    meta = DATA["channels"].setdefault(str(chat_id), {})
+    if mode == "lockdown":
+        meta["lockdown"] = True
+        save_data(DATA)
+        return "تم القفل ✅ — القفل الكامل"
+    if mode == "unlockdown":
+        meta["lockdown"] = False
+        save_data(DATA)
+        return "تم الفتح ✅ — القفل الكامل"
+    value = (mode == "lock")
+    targets = list(DEFAULT_LOCKS.keys()) if "all" in keys else [k for k in keys if k in DEFAULT_LOCKS]
+    meta.setdefault("locks", {})
+    for k in targets:
+        meta["locks"][k] = value
+    save_data(DATA)
+    labels = "، ".join(LOCK_LABELS.get(k, k) for k in targets)
+    return ("تم القفل ✅ — " if value else "تم الفتح ✅ — ") + labels
+
+
+def lock_prompt_text(mode: str, keys: List[str]) -> str:
+    if mode == "lockdown":
+        return "⛔ قفل كامل للقناة: كل المنشورات هتتمسح لحد ما توقفه.\nللتأكيد اضغط الزرار — مالك القناة بس."
+    if mode == "unlockdown":
+        return "✅ إيقاف القفل الكامل.\nللتأكيد اضغط الزرار — مالك القناة بس."
+    targets = list(DEFAULT_LOCKS.keys()) if "all" in keys else [k for k in keys if k in DEFAULT_LOCKS]
+    labels = "، ".join(LOCK_LABELS.get(k, k) for k in targets)
+    if mode == "lock":
+        return f"🔐 قفل: {labels}\nللتأكيد اضغط الزرار — مالك القناة بس."
+    return f"🔓 فتح: {labels}\nللتأكيد اضغط الزرار — مالك القناة بس."
+
+
+async def ask_lock_confirm(bot, chat_id: int, mode: str, keys: List[str]) -> None:
+    token = os.urandom(3).hex()
+    ops = DATA.setdefault("lock_ops", {})
+    now = time.time()
+    for t in [t for t, v in list(ops.items()) if now - float(v.get("ts", 0) or 0) > 3600]:
+        ops.pop(t, None)
+    ops[token] = {"cid": chat_id, "mode": mode, "keys": list(keys), "ts": now}
+    save_data(DATA)
+    await bot.send_message(
+        chat_id, lock_prompt_text(mode, keys),
+        reply_markup=InlineKeyboardMarkup([[btn("✅ تأكيد", SUCCESS, callback_data=f"chlk:{token}")]]),
+    )
+
+
+async def handle_lock_command(bot, chat_id: int, msg, cmd: str, arg: str) -> None:
+    # الأمر نفسه بيتشال من القناة عشان ميفضلش أرشيف أوامر
+    enqueue_delete(chat_id, msg.message_id)
+
+    if cmd == "locks":
+        await bot.send_message(chat_id, locks_status_text(chat_id))
+        return
+
+    if cmd in ("lockdown", "unlockdown"):
+        await ask_lock_confirm(bot, chat_id, cmd, [])
+        return
+
+    if cmd in ("lockall", "unlockall") and not arg:
+        arg = "all"
+
+    mode = "lock" if cmd in ("lock", "lockall") else "unlock"
+    keys, unknown = parse_lock_keys(arg)
+    if unknown:
+        await bot.send_message(chat_id, "❌ مش عارف: " + "، ".join(unknown) + "\n\n" + lock_help_text())
+        return
+    if not keys:
+        await bot.send_message(chat_id, lock_help_text())
+        return
+    await ask_lock_confirm(bot, chat_id, mode, keys)
+
+
+async def handle_lock_confirm(q, data: str, context: ContextTypes.DEFAULT_TYPE) -> None:
+    token = data.split(":", 1)[1] if ":" in data else ""
+    ops = DATA.get("lock_ops") or {}
+    op = ops.get(token)
+    if not op:
+        await q.answer("الطلب ده انتهت صلاحيته — ابعت الأمر تاني.", show_alert=True)
+        return
+    cid = op.get("cid")
+    meta = get_channel(cid)
+    if not meta:
+        await q.answer("القناة مش مربوطة.", show_alert=True)
+        return
+    owner = meta.get("owner_id")
+    if not owner or int(q.from_user.id) != int(owner):
+        await q.answer("❌ الأمر ده لمالك القناة بس.", show_alert=True)
+        return
+    text = apply_lock_op(cid, op.get("mode") or "lock", list(op.get("keys") or []))
+    ops.pop(token, None)
+    DATA["lock_ops"] = ops
+    save_data(DATA)
+    logger.info("أمر قفل من جوه القناة %s نفّذه المالك: %s", cid, text)
+    try:
+        await q.message.edit_text(text)
+    except Exception:
+        try:
+            await context.bot.send_message(cid, text)
+        except Exception:
+            pass
+    await q.answer()
+
+
+# ============================================================
 # 11. حماية المنشورات
 # ============================================================
 async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1357,6 +1543,17 @@ async def on_channel_post(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     meta = get_channel(chat_id)
     if not meta:
         return  # قناة غير مربوطة بالبوت
+
+    # منشور البوت نفسه (تأكيدات الأقفال/التنبيهات): مش بنعالجه ومش بنحذفه
+    if msg.from_user and msg.from_user.id == context.bot.id:
+        return
+
+    # أوامر الأقفال من جوه القناة — قبل أي فحص قفل، عشان تشتغل حتى في القفل الكامل
+    if update.edited_channel_post is None:
+        _cmd = parse_channel_command(msg.text or "")
+        if _cmd:
+            await handle_lock_command(context.bot, chat_id, msg, _cmd[0], _cmd[1])
+            return
 
     # نفس المنشور/نفس التعديل اتعالج قبل كده؟ نتجاهله بدل ما نكرر النسخ والحذف والتنبيه
     edit_tag = ""
@@ -1573,7 +1770,8 @@ HELP_TEXT = (
     "   اختيارية: تغيير معلومات القناة، دعوة المستخدمين، إضافة مشرفين، والنشر.\n"
     "ℹ️ مالك البوت (المشغّل) يقدر ينشر إعلانات في القنوات المربوطة.\n"
     "3) اضغط «➕ ربط قناة» وابعت لينك القناة أو يوزرها.\n\n"
-    "أوامر: /start القائمة • /cancel إلغاء • /help المساعدة\n\n"
+    "أوامر: /start القائمة • /cancel إلغاء • /help المساعدة\n"
+    "أوامر من جوه القناة (لمالكها): /lock و/unlock و/locks و/lockdown و/unlockdown — البوت بيسأل تأكيد بزرار الأول.\n\n"
     f"💬 محتاج مساعدة؟ اضغط «الدعم الفني» وهيفتح شات مباشر مع صاحب البوت (@{SUPPORT_USERNAME})."
 )
 
@@ -2221,6 +2419,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not user:
         return
     remember_user(user)
+
+    # تأكيد أوامر الأقفال من جوه القناة: الضغطة نفسها هي اللي بتحدد الهوية
+    if data.startswith("chlk:"):
+        await handle_lock_confirm(q, data, context)
+        return
 
     if data == "subcheck":
         missing = await missing_subs(context.bot, user.id, force=True)
