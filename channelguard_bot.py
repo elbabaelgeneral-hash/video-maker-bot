@@ -2580,6 +2580,13 @@ async def private_input_dispatcher(update: Update, context: ContextTypes.DEFAULT
         await bc_target_handler(update, context)
     elif ud.get("bc_target"):
         await bc_content_handler(update, context)
+    else:
+        # نص عادي خارج أي خطوة: رد قصير يرجّعه للقائمة بدل ما البوت يفضل ساكت
+        await reply_screen(
+            update, context,
+            "🛡️ مش فاهم الرسالة دي.\nاختار من القائمة تحت، أو ابعت /start.",
+            main_menu_kb(update.effective_user.id),
+        )
 
 
 # ============================================================
