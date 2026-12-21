@@ -1080,17 +1080,23 @@ async def refresh_rights_loop(bot) -> None:
         for cid_s, meta in list(DATA["channels"].items()):
             try:
                 member = await bot.get_chat_member(int(cid_s), bot.id)
-            except TelegramError:
-                continue
+                status = str(getattr(member, "status", "") or "")
+                is_admin = status in ("administrator", "creator")
+                if status == "creator":
+                    rights = {k: True for k in RIGHT_KEYS}
+                else:
+                    rights = {k: right_of(member, k) for k in RIGHT_KEYS}
+            except TelegramError as e:
+                # البوت مش في القناة (اتشال أو القناة اتمسحت): مفيش حماية فعلية،
+                # فالحالة لازم تبقى «متوقفة» مش «شغالة» زي ما كانت بتفضل غلط.
+                if str(meta.get("protection_ok")) != "False":
+                    logger.info("تعذر فحص %s (%s) — الحماية هتتحسب متوقفة", cid_s, str(e)[:80])
+                status = ""
+                is_admin = False
+                rights = {k: False for k in RIGHT_KEYS}
             except Exception as e:
                 logger.warning("فحص صلاحيات %s فشل: %s", cid_s, e)
                 continue
-            status = str(getattr(member, "status", "") or "")
-            is_admin = status in ("administrator", "creator")
-            if status == "creator":
-                rights = {k: True for k in RIGHT_KEYS}
-            else:
-                rights = {k: right_of(member, k) for k in RIGHT_KEYS}
             now_ok = bool(rights.get("can_delete_messages")) if is_admin else False
             if meta.get("protection_ok") == now_ok and meta.get("is_admin") == is_admin:
                 continue
