@@ -159,6 +159,7 @@ DEFAULT_DATA: Dict[str, Any] = {
     "delete_queue": {},          # "chat_id" -> [message_ids] لسه مستنية الحذف (بتتحفظ على القرص)
     "lock_ops": {},              # "token" -> طلب قفل مستني تأكيد مالك القناة من جوه القناة
     "publish_session": {},       # جلسة النشر (حساب المالك) — سترينج الجلسة مخزن هنا بس
+    "pending_notify": {},        # إشعار جماعي مستني تأكيد المشغّل (مبيتبعتش غير بعد التأكيد)
 }
 
 
@@ -2506,6 +2507,76 @@ async def pub_save_me(client, chat_id: int, context: ContextTypes.DEFAULT_TYPE) 
 
 
 # ============================================================
+# 15ج. الإشعار الجماعي (لكل مستخدمي البوت) — بتأكيد قبل الإرسال
+# ============================================================
+def notify_recipients() -> List[int]:
+    """كل اللي استخدموا البوت، من غير حساب المشغّل نفسه."""
+    me = operator_id()
+    out: List[int] = []
+    for uid_s in DATA.get("users", {}).keys():
+        try:
+            uid = int(uid_s)
+        except (TypeError, ValueError):
+            continue
+        if uid and uid != me:
+            out.append(uid)
+    return out
+
+
+def notify_confirm_text(text: str, count: int) -> str:
+    preview = text if len(text) <= 700 else text[:700] + "…"
+    return ("📣 تأكيد الإرسال\n\n"
+            "الرسالة اللي هتتبعت:\n"
+            "«" + preview + "»\n\n"
+            f"هتتبعت لـ {count} مستخدم من اللي استخدموا البوت.\n"
+            "مفيش حاجة هتتبعت غير لما تضغط «ابعتها الآن».")
+
+
+def notify_confirm_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [btn("✅ ابعتها الآن", SUCCESS, callback_data="op:notify_send")],
+        [btn("❌ إلغاء", DANGER, callback_data="op:notify_cancel")],
+    ])
+
+
+async def notify_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """بيستقبل نص الإشعار ويعرض تأكيد بعدد المستلمين — مش بيبعت حاجة."""
+    if not is_operator(update.effective_user.id):
+        return
+    context.user_data.pop("awaiting_notify_text", None)
+    text = (update.message.text or "").strip()
+    if not text:
+        await update.message.reply_text("الرسالة فاضية — ابعتها تاني.")
+        return
+    count = len(notify_recipients())
+    DATA["pending_notify"] = {"text": text, "count": count, "created_at": utcnow_str()}
+    save_data(DATA)
+    await update.message.reply_text(notify_confirm_text(text, count), reply_markup=notify_confirm_kb())
+
+
+async def notify_send_all(context: ContextTypes.DEFAULT_TYPE, chat_id: int, text: str) -> None:
+    ok = 0
+    fail = 0
+    ids = notify_recipients()
+    for uid in ids:
+        try:
+            await context.bot.send_message(uid, text)
+            ok += 1
+        except (Forbidden, BadRequest):
+            fail += 1
+        except TelegramError:
+            fail += 1
+        await asyncio.sleep(0.05)
+    try:
+        await context.bot.send_message(
+            chat_id,
+            f"📣 خلص الإرسال.\n✅ وصلت: {ok}\n❌ فشلت: {fail}\n(الإجمالي: {len(ids)})",
+        )
+    except Exception:
+        logger.warning("تعذر إرسال ملخص الإشعار للمشغّل")
+
+
+# ============================================================
 # 16. لوحة تحكم المشغّل
 # ============================================================
 def op_panel_kb() -> InlineKeyboardMarkup:
@@ -2514,6 +2585,7 @@ def op_panel_kb() -> InlineKeyboardMarkup:
         [btn("📣 الاشتراك الإجباري", PRIMARY, callback_data="op:subs")],
         [btn("📤 نشر رسائل في قناة", SUCCESS, callback_data="op:bc")],
         [btn("📤 جلسة النشر", SUCCESS, callback_data="op:pubsession")],
+        [btn("📣 إشعار جماعي", SUCCESS, callback_data="op:notify")],
         [btn("👥 المستخدمون", PRIMARY, callback_data="op:users")],
         [btn("⚙️ إعدادات عامة", PRIMARY, callback_data="op:settings")],
         [btn("🔙 رجوع", PRIMARY, callback_data="main_menu")],
@@ -2624,6 +2696,41 @@ async def op_router(q, data: str, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if data == "op:stats":
         await show_op_stats(q, context)
+        return
+
+    if data == "op:notify":
+        DATA["pending_notify"] = {}
+        save_data(DATA)
+        context.user_data["awaiting_notify_text"] = True
+        await safe_edit(q,
+                        "📣 إشعار جماعي\n\n"
+                        "ابعت الرسالة اللي عايز تبعتها لكل مستخدمي البوت.\n"
+                        "هتطلعلك تأكيد بعدد المستلمين، ومفيش حاجة بتتبعت غير لما توافق.\n\n"
+                        "أو /cancel للإلغاء.",
+                        reply_markup=InlineKeyboardMarkup(
+                            [[btn("🔙 رجوع", PRIMARY, callback_data="op:panel")]]))
+        return
+
+    if data == "op:notify_cancel":
+        DATA["pending_notify"] = {}
+        save_data(DATA)
+        context.user_data.pop("awaiting_notify_text", None)
+        await q.answer("اتلغى.")
+        await safe_edit(q, "🛠️ لوحة تحكم المشغّل:", reply_markup=op_panel_kb())
+        return
+
+    if data == "op:notify_send":
+        pending = DATA.get("pending_notify") or {}
+        text = (pending.get("text") or "").strip()
+        if not text:
+            await q.answer("مفيش رسالة معلقة — ابعت الرسالة الأول.", show_alert=True)
+            return
+        DATA["pending_notify"] = {}
+        save_data(DATA)
+        await q.answer("بدأنا الإرسال…")
+        await safe_edit(q, "📣 جاري الإرسال…", reply_markup=InlineKeyboardMarkup(
+            [[btn("🔙 رجوع", PRIMARY, callback_data="op:panel")]]))
+        asyncio.create_task(notify_send_all(context, q.message.chat_id, text))
         return
 
     if data == "op:pubsession":
@@ -3127,6 +3234,8 @@ async def private_input_dispatcher(update: Update, context: ContextTypes.DEFAULT
         await bypass_user_input_handler(update, context)
     elif ud.get("awaiting_sub_input"):
         await sub_input_handler(update, context)
+    elif ud.get("awaiting_notify_text"):
+        await notify_text_handler(update, context)
     elif ud.get("awaiting_pub_code"):
         await pub_code_handler(update, context)
     elif ud.get("awaiting_bc_target"):
