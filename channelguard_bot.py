@@ -18,6 +18,7 @@ ChannelGuard — حماية قنوات تيليجرام (نسخة متعددة �
 بدون Telethon وبدون ربط حساب شخصي — توكن بوت فقط.
 """
 import os
+import re
 import sys
 import json
 import time
@@ -2162,6 +2163,9 @@ async def op_router(q, data: str, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     if data == "op:bc":
+        # أي هدف قديم يتشال قبل ما نستقبل هدف جديد (كان بيخلي رقم قناة يتنشر كنص)
+        for _k in ("bc_target", "bc_title", "bc_username"):
+            context.user_data.pop(_k, None)
         context.user_data["awaiting_bc_target"] = True
         await safe_edit(q,
                         "📤 نشر رسائل في قناة\n\n"
@@ -2509,6 +2513,9 @@ async def bc_target_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     if not is_operator(update.effective_user.id):
         return
     raw = (update.message.text or "").strip()
+    context.user_data.pop("bc_target", None)
+    context.user_data.pop("bc_title", None)
+    context.user_data.pop("bc_username", None)
     chat, err = await resolve_chat(context, raw)
     if err:
         await update.message.reply_text("❌ " + err)
@@ -2544,6 +2551,21 @@ async def bc_content_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if not target or not is_operator(update.effective_user.id):
         return
     msg = update.message
+    raw = (msg.text or "").strip()
+    # لو بعت مرجع قناة تانية (ID أو يوزر أو لينك) وإحنا في وضع المحتوى:
+    # نلغي الهدف القديم ونقراه كهدف جديد بدل ما يتنشر كنص في القناة الحالية
+    looks_like_target = (
+        re.fullmatch(r"-?\d{6,}", raw) is not None
+        or raw.startswith("@")
+        or "t.me/" in raw
+    )
+    if looks_like_target:
+        context.user_data.pop("bc_target", None)
+        context.user_data.pop("bc_title", None)
+        context.user_data.pop("bc_username", None)
+        context.user_data["awaiting_bc_target"] = True
+        await bc_target_handler(update, context)
+        return
     try:
         sent = await context.bot.copy_message(
             chat_id=target, from_chat_id=update.effective_chat.id, message_id=msg.message_id
