@@ -176,6 +176,28 @@ def scan(path):
     return s_fast, "ensemble", time.time() - t0
 
 
+_FAILS = {"n": 0}
+
+
+def _service_failed(bot, msg, owner_id, chat_id, title, uid, err):
+    """لو الخدمة فشلت: مسح احتياطي، بس بعد 3 فشل متتالي نوقف المسح ونبلّغ (حماية من مسح كل حاجة)."""
+    _FAILS["n"] += 1
+    log.warning("خدمة التحليل فشلت (%s) — فشل متتالي %d", err, _FAILS["n"])
+    if _FAILS["n"] <= 3:
+        try:
+            await bot.delete_message(chat_id, msg.message_id)
+            _stat(True, uid, (chat_id, title))
+        except Exception:
+            pass
+    if owner_id:
+        try:
+            await bot.send_message(owner_id, "خدمة التحليل مش ردت (%d مرة) — %s (%s)%s"
+                                   % (_FAILS["n"], title, chat_id,
+                                      "" if _FAILS["n"] <= 3 else " · وقفت المسح الاحتياطي"))
+        except Exception:
+            pass
+
+
 def _stat(porn, uid, chat):
     if porn:
         _STATS["deleted"] += 1
@@ -269,19 +291,9 @@ async def handle(bot, msg, owner_id=0):
             try:
                 obj, secs = await asyncio.to_thread(svc_post, "/fast_id", {"file_id": fid})
             except Exception as e:
-                log.warning("الخدمة مش ردت (%s) — مسح احتياطي", e)
-                try:
-                    await bot.delete_message(chat_id, msg.message_id)
-                except Exception:
-                    pass
-                _stat(True, uid, (chat_id, title))
-                if owner_id:
-                    try:
-                        await bot.send_message(owner_id, "خدمة التحليل مش ردت — الصورة %s اتمسحت احتياطي · %s (%s)"
-                                               % (msg.message_id, title, chat_id))
-                    except Exception:
-                        pass
+                await _service_failed(bot, msg, owner_id, chat_id, title, uid, e)
                 return True
+            _FAILS["n"] = 0
             fast_score = float(obj.get("score") or 0.0)
             fast_hit = bool(obj.get("verdict"))
             log.info("fast %.3f | %.2fs | hit=%s", fast_score, secs, fast_hit)
@@ -334,7 +346,7 @@ def install(mod):
         log.warning("NSFW: مفيش on_channel_post")
         return False
     owner = 0
-    for attr in ("OWNER_ID", "ADMIN_ID", "BOT_OWNER"):
+    for attr in ("OPERATOR_ID", "OWNER_ID", "ADMIN_ID", "BOT_OWNER"):
         if getattr(mod, attr, None):
             try:
                 owner = int(getattr(mod, attr))
