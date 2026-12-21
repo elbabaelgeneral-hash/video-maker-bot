@@ -43,6 +43,8 @@ def _media(msg):
         return "animation"
     if getattr(msg, "video", None) is not None:
         return "video"
+    if getattr(msg, "video_note", None) is not None:
+        return "video_note"
     doc = getattr(msg, "document", None)
     if doc is not None and (getattr(doc, "mime_type", "") or "").startswith("image/"):
         return "document"
