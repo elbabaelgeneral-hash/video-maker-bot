@@ -37,7 +37,18 @@ CG_SCRIPT = os.path.join(HERE, "channelguard_bot.py")
 CG_STANDBY_SCRIPT = os.path.join(HERE, "cg_standby.py")
 SHOP_DIR = os.path.join(HERE, "numbers_bot")
 SHOP_SCRIPT = os.path.join(SHOP_DIR, "bot.py")
-SHOP_TARBALL = os.path.join(HERE, "numbers_shop.tar.gz")
+def _shop_tarball():
+    """The shop ships as numbers_shop.tar.gz, but GitHub's upload widget
+    renames a re-upload to "numbers_shop.tar (N).gz", so take the newest."""
+    exact = os.path.join(HERE, "numbers_shop.tar.gz")
+    if os.path.exists(exact):
+        return exact
+    import glob
+    found = sorted(glob.glob(os.path.join(HERE, "numbers_shop*.gz")))
+    return found[-1] if found else exact
+
+
+SHOP_TARBALL = _shop_tarball()
 
 RESTART_DELAY = 10
 WATCH_EVERY = 5
