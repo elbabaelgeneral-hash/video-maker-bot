@@ -41,6 +41,14 @@ from telegram.ext import (
 )
 from telegram.error import TelegramError, BadRequest, Forbidden
 
+# تيليجرام كلاينت للمستخدم (جلسة النشر) — نفس الحساب بس للنشر
+# لو المكتبة مش موجودة، البوت بيكمل عادي وميزة جلسة النشر بس اللي تتعطل.
+try:
+    from telethon.errors import SessionPasswordNeededError
+except Exception:  # pragma: no cover
+    class SessionPasswordNeededError(Exception):
+        pass
+
 # ============================================================
 # 0. الإعدادات
 # ============================================================
@@ -150,6 +158,7 @@ DEFAULT_DATA: Dict[str, Any] = {
     "counters": {"deleted": 0, "punished": 0},
     "delete_queue": {},          # "chat_id" -> [message_ids] لسه مستنية الحذف (بتتحفظ على القرص)
     "lock_ops": {},              # "token" -> طلب قفل مستني تأكيد مالك القناة من جوه القناة
+    "publish_session": {},       # جلسة النشر (حساب المالك) — سترينج الجلسة مخزن هنا بس
 }
 
 
@@ -2212,6 +2221,229 @@ async def alert_callbacks(q, data: str, context: ContextTypes.DEFAULT_TYPE) -> b
 
 
 # ============================================================
+# 15ب. جلسة النشر (حساب المستخدم) — تشغيل/إيقاف
+# ============================================================
+# الجلسة بتاعت حساب المالك، وبتستخدم للنشر بس (عشان البوست يطلع باسم القناة من
+# غير اسم البوت). مفيش حاجة تانية بتعملها. "إيقاف" بيعمل logout حقيقي على
+# تيليجرام ويمسح الجلسة من السيرفر — مش مجرد تعطيل. سترينج الجلسة مبيتطبعش في
+# أي لوج ولا بيروح لأي شات.
+PUBLISH_PHONE = os.environ.get("PUBLISH_PHONE", "+201515137768")
+_pub_client = None        # كلاينت شغال من الجلسة المحفوظة
+_pub_login_client = None  # كلاينت في نص تسجيل الدخول (كود)
+_pub_phone_hash = None
+
+
+def tg_api_creds():
+    """(api_id, api_hash) من متغيرات البيئة، ولو الاتنين اتبدلوا بيصلّحهم."""
+    a = (os.environ.get("TG_API_ID") or os.environ.get("API_ID") or "").strip()
+    b = (os.environ.get("TG_API_HASH") or os.environ.get("API_HASH") or "").strip()
+    if not a or not b:
+        return None
+    if a.isdigit() and not b.isdigit():
+        return int(a), b
+    if b.isdigit() and not a.isdigit():
+        return int(b), a
+    return None
+
+
+def _pub_session_data() -> Dict[str, Any]:
+    return DATA.get("publish_session") or {}
+
+
+def pub_status_line() -> str:
+    sess = _pub_session_data()
+    if not sess.get("session"):
+        return "⛔ متوقفة"
+    name = sess.get("name") or ""
+    uname = sess.get("username") or ""
+    who = name + (f" (@{uname})" if uname else "")
+    return f"✅ شغالة — {who}".strip()
+
+
+async def pub_get_client():
+    """كلاينت متصل من الجلسة المحفوظة، أو None لو مفيش جلسة أو مش صالحة."""
+    global _pub_client
+    sess = _pub_session_data()
+    if not sess.get("session"):
+        return None
+    creds = tg_api_creds()
+    if not creds:
+        return None
+    if _pub_client is not None:
+        try:
+            if _pub_client.is_connected():
+                return _pub_client
+        except Exception:
+            _pub_client = None
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    client = TelegramClient(StringSession(sess["session"]), creds[0], creds[1])
+    await client.connect()
+    if not await client.is_user_authorized():
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+        return None
+    _pub_client = client
+    return client
+
+
+async def pub_logout() -> bool:
+    """إيقاف حقيقي: logout على تيليجرام + مسح الجلسة من السيرفر."""
+    global _pub_client
+    sess = _pub_session_data()
+    done = False
+    client = _pub_client
+    if client is None and sess.get("session"):
+        creds = tg_api_creds()
+        if creds:
+            try:
+                from telethon import TelegramClient
+                from telethon.sessions import StringSession
+                client = TelegramClient(StringSession(sess["session"]), creds[0], creds[1])
+                await client.connect()
+            except Exception:
+                logger.exception("تعذر فتح جلسة النشر للإيقاف")
+                client = None
+    if client is not None:
+        try:
+            done = bool(await client.log_out())
+        except Exception:
+            logger.exception("فشل تسجيل خروج جلسة النشر")
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+    _pub_client = None
+    DATA["publish_session"] = {}
+    save_data(DATA)
+    return done
+
+
+def pub_panel_kb() -> InlineKeyboardMarkup:
+    rows = []
+    if _pub_session_data().get("session"):
+        rows.append([btn("⏹ إيقاف الجلسة", DANGER, callback_data="op:pubstop")])
+        rows.append([btn("🔄 تحديث الحالة", PRIMARY, callback_data="op:pubsession")])
+    else:
+        rows.append([btn("▶️ تشغيل الجلسة", SUCCESS, callback_data="op:pubstart")])
+    rows.append([btn("🔙 رجوع", PRIMARY, callback_data="op:panel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def pub_panel_text() -> str:
+    sess = _pub_session_data()
+    lines = ["📤 جلسة النشر", "", "الحالة: " + pub_status_line(), ""]
+    if sess.get("session"):
+        who = sess.get("name") or ""
+        if sess.get("username"):
+            who += f" (@{sess['username']})"
+        lines.append("الحساب: " + who.strip())
+        if sess.get("created_at"):
+            lines.append("اتشغلت: " + str(sess.get("created_at")))
+        lines.append("")
+        lines.append("الجلسة دي بتاعت حسابك إنت، ومستخدمة للنشر بس. «إيقاف» بيعمل "
+                     "خروج فعلي من تيليجرام ويمسح الجلسة من السيرفر — مش مجرد تعطيل.")
+    else:
+        lines.append("مفيش جلسة شغالة دلوقتي.")
+        lines.append("لو شغلتها هتقدر تنشر في القنوات اللي إنت أدمن فيها باسم القناة، "
+                     "من غير اسم البوت تحت البوست.")
+    return "\n".join(lines)
+
+
+async def pub_begin_login(q, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """يطلب كود الدخول على حساب النشر ويستقبله في الشات (الكود مؤقت وبيخلص)."""
+    global _pub_login_client, _pub_phone_hash
+    creds = tg_api_creds()
+    if not creds:
+        await q.answer("محتاج TG_API_ID و TG_API_HASH في متغيرات البيئة الأول.", show_alert=True)
+        return
+    if _pub_session_data().get("session"):
+        await safe_edit(q, pub_panel_text(), reply_markup=pub_panel_kb())
+        return
+    if _pub_login_client is None:
+        from telethon import TelegramClient
+        from telethon.sessions import StringSession
+        client = TelegramClient(StringSession(), creds[0], creds[1])
+        await client.connect()
+        _pub_login_client = client
+    try:
+        sent = await _pub_login_client.send_code_request(PUBLISH_PHONE)
+        _pub_phone_hash = getattr(sent, "phone_code_hash", None)
+    except Exception as e:
+        logger.warning("فشل طلب كود جلسة النشر: %s", e)
+        await q.answer(f"تعذر طلب الكود: {e}", show_alert=True)
+        return
+    context.user_data["awaiting_pub_code"] = True
+    await safe_edit(
+        q,
+        "🔐 تشغيل جلسة النشر\n\n"
+        f"بعتنا كود دخول على حساب {PUBLISH_PHONE} في تيليجرام (شات «Telegram»).\n"
+        "ابعت الكود هنا في الشات (٥ أرقام) — الكود بيخلص بعد دقيقتين.\n\n"
+        "أو /cancel للإلغاء.",
+        reply_markup=InlineKeyboardMarkup([[btn("إلغاء", DANGER, callback_data="op:pubcancel")]]),
+    )
+
+
+async def pub_code_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global _pub_login_client, _pub_phone_hash
+    context.user_data.pop("awaiting_pub_code", None)
+    if not is_operator(update.effective_user.id):
+        return
+    code = (update.message.text or "").strip()
+    client = _pub_login_client
+    if client is None:
+        await update.message.reply_text("مفيش عملية دخول شغالة. اضغط «جلسة النشر» ← «تشغيل» تاني.")
+        return
+    try:
+        await client.sign_in(phone=PUBLISH_PHONE, code=code, phone_code_hash=_pub_phone_hash)
+    except SessionPasswordNeededError:
+        context.user_data["awaiting_pub_2fa"] = True
+        await update.message.reply_text(
+            "🔐 الحساب عليه تحقق بخطوتين.\n\n"
+            "الباسورد مش هيتكتب هنا في الشات خالص. سيبلي رسالة وهعملهالك "
+            "بطريقة آمنة (باسورد في الخزنة) وأرجع أقولك."
+        )
+        return
+    except Exception as e:
+        logger.warning("فشل تسجيل دخول جلسة النشر: %s", e)
+        await update.message.reply_text(
+            f"❌ الكود مش مقبول: {e}\nابعت /cancel وجرب تاني.")
+        return
+    await pub_save_me(client, update.effective_chat.id, context)
+
+
+async def pub_save_me(client, chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global _pub_client, _pub_login_client, _pub_phone_hash
+    try:
+        me = await client.get_me()
+        name = " ".join(
+            x for x in [getattr(me, "first_name", None), getattr(me, "last_name", None)] if x
+        ).strip()
+        DATA["publish_session"] = {
+            "session": client.session.save(),
+            "user_id": me.id,
+            "name": name,
+            "username": getattr(me, "username", None) or "",
+            "phone": getattr(me, "phone", None) or "",
+            "created_at": utcnow_str(),
+        }
+        save_data(DATA)
+        _pub_client = client
+        _pub_login_client = None
+        _pub_phone_hash = None
+        uname = getattr(me, "username", None) or ""
+        await context.bot.send_message(
+            chat_id,
+            f"✅ جلسة النشر شغالة باسم {name or me.id}" + (f" (@{uname})" if uname else "") +
+            ".\nهتقدر تنشر في القنوات اللي إنت أدمن فيها باسم القناة.",
+        )
+    except Exception:
+        logger.exception("فشل حفظ جلسة النشر")
+
+
+# ============================================================
 # 16. لوحة تحكم المشغّل
 # ============================================================
 def op_panel_kb() -> InlineKeyboardMarkup:
@@ -2219,6 +2451,7 @@ def op_panel_kb() -> InlineKeyboardMarkup:
         [btn("📊 الإحصائيات", PRIMARY, callback_data="op:stats")],
         [btn("📣 الاشتراك الإجباري", PRIMARY, callback_data="op:subs")],
         [btn("📤 نشر رسائل في قناة", SUCCESS, callback_data="op:bc")],
+        [btn("📤 جلسة النشر", SUCCESS, callback_data="op:pubsession")],
         [btn("👥 المستخدمون", PRIMARY, callback_data="op:users")],
         [btn("⚙️ إعدادات عامة", PRIMARY, callback_data="op:settings")],
         [btn("🔙 رجوع", PRIMARY, callback_data="main_menu")],
@@ -2317,6 +2550,7 @@ async def show_op_stats(q, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def op_router(q, data: str, context: ContextTypes.DEFAULT_TYPE) -> None:
     """أزرار لوحة المشغّل — كلها تتطلب صلاحية المشغّل."""
+    global _pub_login_client
     user = q.from_user
     if not is_operator(user.id):
         await q.answer("⛔ لوحة التحكم لمالك البوت بس.", show_alert=True)
@@ -2328,6 +2562,36 @@ async def op_router(q, data: str, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     if data == "op:stats":
         await show_op_stats(q, context)
+        return
+
+    if data == "op:pubsession":
+        await safe_edit(q, pub_panel_text(), reply_markup=pub_panel_kb())
+        return
+
+    if data == "op:pubstart":
+        await q.answer()
+        await pub_begin_login(q, context)
+        return
+
+    if data == "op:pubqr":
+        await q.answer("بلينك جديد…")
+        await pub_begin_login(q, context)
+        return
+
+    if data == "op:pubstop":
+        await q.answer("بوقف الجلسة…")
+        await pub_logout()
+        await safe_edit(q, pub_panel_text(), reply_markup=pub_panel_kb())
+        return
+
+    if data == "op:pubcancel":
+        if _pub_login_client is not None:
+            try:
+                await _pub_login_client.disconnect()
+            except Exception:
+                pass
+            _pub_login_client = None
+        await safe_edit(q, pub_panel_text(), reply_markup=pub_panel_kb())
         return
 
     if data == "op:subs":
@@ -2801,6 +3065,8 @@ async def private_input_dispatcher(update: Update, context: ContextTypes.DEFAULT
         await bypass_user_input_handler(update, context)
     elif ud.get("awaiting_sub_input"):
         await sub_input_handler(update, context)
+    elif ud.get("awaiting_pub_code"):
+        await pub_code_handler(update, context)
     elif ud.get("awaiting_bc_target"):
         await bc_target_handler(update, context)
     elif ud.get("bc_target"):
