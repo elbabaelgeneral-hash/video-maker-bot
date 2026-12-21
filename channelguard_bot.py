@@ -122,6 +122,10 @@ except (TypeError, ValueError):
 
 SUCCESS, DANGER, PRIMARY = "success", "danger", "primary"
 
+# زرار الدعم الفني: رابط مباشر لشات صاحب البوت (مش callback ومش شاشة جوه البوت)
+SUPPORT_USERNAME = os.environ.get("SUPPORT_USERNAME", "A_G_L7").lstrip("@")
+SUPPORT_URL = f"https://t.me/{SUPPORT_USERNAME}"
+
 
 def btn(text: str, style: Optional[str] = None, **kwargs) -> InlineKeyboardButton:
     """زر ملوّن: أحمر/أخضر/أزرق على العملاء الحديثة، وبدون لون على القديمة."""
@@ -704,6 +708,7 @@ def main_menu_kb(uid: int) -> InlineKeyboardMarkup:
     # شبكة أزرار: كل زرارين في صف، والإيموجي في آخر نص كل زرار، وكل زرار له
     # style (أزرق للتنقل والمعلومات، أخضر للأفعال الإيجابية) — مفيش زرار بلا لون.
     rows = [
+        [btn("الدعم الفني 💬", PRIMARY, url=SUPPORT_URL)],
         [btn("قنواتي 📋", PRIMARY, callback_data="my_channels"),
          btn("ربط قناة ➕", SUCCESS, callback_data="link_channel")],
         [btn("حالة الحماية 🛡️", PRIMARY, callback_data="go:status"),
@@ -734,6 +739,11 @@ def rich_menu_payload(uid: int) -> Dict[str, Any]:
         rows.append([("لوحة التحكم 🛠️", PRIMARY, "op:panel"),
                      ("إحصائيات 📊", PRIMARY, "op:stats")])
     blocks: List[Dict[str, Any]] = [{"type": "paragraph", "text": "🛡️ القائمة الرئيسية:"}]
+    blocks.append({
+        "type": "buttons",
+        "align": "center",
+        "buttons": [{"text": "الدعم الفني 💬", "style": PRIMARY, "url": SUPPORT_URL}],
+    })
     for row in rows:
         blocks.append({
             "type": "buttons",
@@ -1056,6 +1066,53 @@ async def check_channel_info(bot, cid_s: str) -> None:
     if not changed:
         return
     await restore_and_alert(bot, int(cid_s), changed)
+
+
+async def refresh_rights_loop(bot) -> None:
+    """كل 3 دقايق: يحدّث حالة صلاحيات البوت في كل قناة.
+
+    القناة اللي اتربطت والبوت لسه مش مشرف فيها بتبدأ الحماية لوحدها أول ما
+    يترقّى — من غير ما صاحبها يربطها تاني.
+    """
+    while True:
+        await asyncio.sleep(180)
+        changed = False
+        for cid_s, meta in list(DATA["channels"].items()):
+            try:
+                member = await bot.get_chat_member(int(cid_s), bot.id)
+            except TelegramError:
+                continue
+            except Exception as e:
+                logger.warning("فحص صلاحيات %s فشل: %s", cid_s, e)
+                continue
+            status = str(getattr(member, "status", "") or "")
+            is_admin = status in ("administrator", "creator")
+            if status == "creator":
+                rights = {k: True for k in RIGHT_KEYS}
+            else:
+                rights = {k: right_of(member, k) for k in RIGHT_KEYS}
+            now_ok = bool(rights.get("can_delete_messages")) if is_admin else False
+            if meta.get("protection_ok") == now_ok and meta.get("is_admin") == is_admin:
+                continue
+            was_ok = bool(meta.get("protection_ok"))
+            meta["protection_ok"] = now_ok
+            meta["is_admin"] = is_admin
+            meta["rights"] = rights
+            changed = True
+            logger.info("تحديث حالة الحماية %s: admin=%s protection=%s", cid_s, is_admin, now_ok)
+            owner = meta.get("owner_id")
+            if now_ok and not was_ok and owner:
+                try:
+                    await bot.send_message(
+                        chat_id=owner,
+                        text=("✅ الحماية اشتغلت في «" + (meta.get("title") or cid_s) + "».\n"
+                              "البوت بقى مشرف بالصلاحيات المطلوبة — أي محتوى ممنوع هيتحذف "
+                              "وتوصلك نسخة منه هنا."),
+                    )
+                except TelegramError:
+                    pass
+        if changed:
+            save_data(DATA)
 
 
 async def info_watch_loop(bot) -> None:
@@ -1509,7 +1566,8 @@ HELP_TEXT = (
     "   اختيارية: تغيير معلومات القناة، دعوة المستخدمين، إضافة مشرفين، والنشر.\n"
     "ℹ️ مالك البوت (المشغّل) يقدر ينشر إعلانات في القنوات المربوطة.\n"
     "3) اضغط «➕ ربط قناة» وابعت لينك القناة أو يوزرها.\n\n"
-    "أوامر: /start القائمة • /cancel إلغاء • /help المساعدة"
+    "أوامر: /start القائمة • /cancel إلغاء • /help المساعدة\n\n"
+    f"💬 محتاج مساعدة؟ اضغط «الدعم الفني» وهيفتح شات مباشر مع صاحب البوت (@{SUPPORT_USERNAME})."
 )
 
 
@@ -1610,6 +1668,11 @@ async def prompt_link_channel(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def handle_channel_link_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """ربط القناة: بيتم على طول لأي حد — من غير ما نقفله.
+
+    بعد الربط بنقول له حالة الحماية الحقيقية: لو البوت مش مشرف، بنطلب ترقيته
+    بالصلاحيات بالاسم، والحماية بتشتغل لوحدها أول ما يترقّى (مفيش ربط تاني).
+    """
     user = update.effective_user
     raw = (update.message.text or "").strip()
     context.user_data.pop("awaiting_channel_link", None)
@@ -1622,47 +1685,33 @@ async def handle_channel_link_input(update: Update, context: ContextTypes.DEFAUL
         await update.message.reply_text("❌ ده مش قناة. البوت بيحمي القنوات بس.")
         return
 
-    # لازم اللي بيربط يكون مشرف/مالك القناة
-    try:
-        m = await context.bot.get_chat_member(chat.id, user.id)
-        role = getattr(m, "status", "")
-    except TelegramError:
-        role = ""
-    if role not in ("administrator", "creator"):
-        await update.message.reply_text(
-            "❌ مش مسموح: أنت مش مشرف في القناة دي.\n"
-            "الربط متاح لأي مشرف أو مالك للقناة، عشان محدش يربط قناة مش بتاعته.\n"
-            "لو إنت مشرف فعلاً، اتأكد إنك بتكلّمني من نفس حسابك اللي فيه الصلاحية."
-        )
-        return
-
-    r = await bot_rights(context.bot, chat.id)
-    if not r.get("status"):
-        await update.message.reply_text(
-            "❌ مش قدرت أقرأ صلاحيات البوت في القناة دي (تيليجرام مرجّعش بيانات العضوية).\n"
-            "اتأكد إن البوت عضو أو مشرف في القناة، وبعدين ابعت لينك القناة تاني.\n\n"
-            + perms_requirements_text()
-        )
-        return
-    if not r.get("is_admin"):
-        await update.message.reply_text(
-            "❌ البوت مش مشرف في القناة، فمش قادر يحميها.\n\n"
-            "الخطوات:\n"
-            "1) افتح القناة ← Administrators ← Add Admin ← اختار البوت.\n"
-            "2) فعّل له الصلاحيات دي:\n\n"
-            + perms_requirements_text()
-            + "\n\nبعد ما تضيفه مشرف، ابعت لينك القناة تاني وهكمّل الربط."
-        )
-        return
-    missing_required = perms_missing(r, required_only=True)
-
     existing = get_channel(chat.id)
     if existing and existing.get("owner_id") != user.id:
-        await update.message.reply_text("❌ القناة دي مربوطة بحساب تاني. صاحبها هو اللي يقدر يفصلها.")
+        await update.message.reply_text(
+            "ℹ️ القناة دي مربوطة بالبوت بالفعل من حساب تاني ("
+            + user_label(existing.get("owner_id")) + ").\n"
+            "الحماية شغالة عليها عادي — مفيش داعي تربطها تاني.\n"
+            "لو عايز تديرها من حسابك: صاحب الحساب ده يفصلها من «قنواتي» ← «فصل القناة»، "
+            "وبعدها تربطها إنت."
+        )
         return
 
+    # حالة البوت نفسه في القناة (مش شرط للربط — بس بنقولها بصراحة)
+    r = await bot_rights(context.bot, chat.id)
+    bot_present = bool(r.get("status"))
+    bot_admin = bool(r.get("is_admin"))
+    protection_ok = bool(r.get("can_delete_messages"))
+
+    # دور اللي بيربط: للعرض والتوضيح بس، مش شرط للربط
+    linker_role = ""
+    try:
+        _m = await context.bot.get_chat_member(chat.id, user.id)
+        linker_role = str(getattr(_m, "status", "") or "")
+    except TelegramError:
+        linker_role = ""
+
     snapshot = None
-    if r.get("can_change_info"):
+    if protection_ok and r.get("can_change_info"):
         try:
             snapshot = await take_info_snapshot(context.bot, chat.id)
         except TelegramError:
@@ -1679,37 +1728,70 @@ async def handle_channel_link_input(update: Update, context: ContextTypes.DEFAUL
         "protect_info": bool(snapshot),
         "snapshot": snapshot,
         "rights": {k: bool(r.get(k)) for k in RIGHT_KEYS},
-        "protection_ok": bool(r.get("can_delete_messages")),
+        "is_admin": bot_admin,
+        "linker_role": linker_role,
+        "protection_ok": protection_ok,
         "can_post": bool(r.get("can_post_messages")),
     }
     save_data(DATA)
 
-    lines = [f"✅ تم ربط القناة: {chat.title}"]
-    lines.append(f"🔗 {channel_link(get_channel(chat.id), chat.id)}")
-    lines.append("")
-    if missing_required:
-        lines.append("🛑 الحماية متوقفة: البوت مشرف بس ناقصه صلاحية مطلوبة ("
-                     + "، ".join(missing_required) + ").")
-        lines.append("من غير «حذف الرسائل» البوت مش قادر يمسح أي محتوى — القناة مربوطة، "
-                     "لكن مفيش حماية فعلية دلوقتي.")
-        lines.append("فعّلها من Administrators ← البوت ← الصلاحيات، وبعدين اضغط "
-                     "«🔄 إعادة فحص الصلاحيات» في لوحة القناة.")
+    link = channel_link(get_channel(chat.id), chat.id)
+    lines = [f"✅ تم ربط القناة: {chat.title}", f"🔗 {link}", ""]
+
+    if not bot_present:
+        lines.append("🛑 البوت مش موجود في القناة لسه — يعني مفيش حماية دلوقتي.")
+        lines.append("")
+        lines.append("ارفع البوت مشرف من: القناة ← Administrators ← Add Admin ← @eskethwerbot")
+        lines.append("وفعّل له الصلاحيات دي:")
+        lines.append("")
+        lines.append(perms_requirements_text())
+        lines.append("")
+        lines.append("أول ما ترفعه مشرف، الحماية بتشتغل لوحدها في خلال ٣ دقايق — "
+                     "مش محتاج تربط القناة تاني.")
+    elif not bot_admin:
+        lines.append("🛑 البوت عضو في القناة بس مش مشرف — يعني مفيش حماية دلوقتي.")
+        lines.append("")
+        lines.append("ارفع البوت مشرف من: القناة ← Administrators ← Add Admin ← @eskethwerbot")
+        lines.append("وفعّل له الصلاحيات دي:")
+        lines.append("")
+        lines.append(perms_requirements_text())
+        lines.append("")
+        lines.append("أول ما ترفعه مشرف، الحماية بتشتغل لوحدها في خلال ٣ دقايق — "
+                     "مش محتاج تربط القناة تاني.")
     else:
-        lines.append("الحماية شغالة دلوقتي: أي وسائط مرئية ينشرها أدمن هتتحذف وتوصلك نسخة منها هنا.")
-    if r.get("can_change_info"):
-        lines.append("🛡️ حماية معلومات القناة مفعّلة (الاسم/الوصف/الصورة).")
-    else:
-        lines.append("ℹ️ حماية معلومات القناة متوقفة — البوت مش معاه صلاحية «تغيير معلومات القناة».")
-    lines.append("")
-    lines.append(perms_status_text(r))
+        missing_required = perms_missing(r, required_only=True)
+        if missing_required:
+            lines.append("🛑 الحماية متوقفة: البوت مشرف بس ناقصه صلاحية مطلوبة ("
+                         + "، ".join(missing_required) + ").")
+            lines.append("من غيرها البوت مش قادر يمسح أي محتوى — القناة مربوطة، "
+                         "لكن مفيش حماية فعلية دلوقتي.")
+            lines.append("فعّلها من Administrators ← البوت ← الصلاحيات، وبعدين اضغط "
+                         "«🔄 إعادة فحص الصلاحيات» في لوحة القناة.")
+        else:
+            lines.append("الحماية شغالة دلوقتي: أي وسائط مرئية ينشرها أدمن هتتحذف "
+                         "وتوصلك نسخة منها هنا.")
+        if r.get("can_change_info"):
+            lines.append("🛡️ حماية معلومات القناة مفعّلة (الاسم/الوصف/الصورة).")
+        else:
+            lines.append("ℹ️ حماية معلومات القناة متوقفة — البوت مش معاه صلاحية "
+                         "«تغيير معلومات القناة».")
+        lines.append("")
+        lines.append(perms_status_text(r))
+        miss_opt = perms_missing(r)
+        if miss_opt:
+            lines.append("")
+            lines.append("ℹ️ صلاحيات اختيارية مش مفعّلة: " + "، ".join(miss_opt)
+                         + " — المميزات المرتبطة بيها هتفضل مقفولة لحد ما تتفعّل.")
+
+    if linker_role and linker_role not in ("administrator", "creator"):
+        lines.append("")
+        lines.append("ℹ️ إنت مش مشرف في القناة، فالربط اتحفظ باسمك — بس الترقية محتاجة "
+                     "مشرف أو مالك القناة يعملها.")
+
     lines.append("")
     lines.append("ℹ️ مالك البوت (المشغّل) يقدر ينشر إعلانات في القنوات المربوطة، "
                  "والرسالة بتظهر في القناة باسم البوت. الحماية مش متأثرة بيها.")
-    miss_opt = perms_missing(r)
-    if miss_opt:
-        lines.append("")
-        lines.append("ℹ️ صلاحيات اختيارية مش مفعّلة: " + "، ".join(miss_opt)
-                     + " — المميزات المرتبطة بيها هتفضل مقفولة لحد ما تتفعّل.")
+
     await update.message.reply_text("\n".join(lines),
                                     reply_markup=channel_panel_kb(str(chat.id)))
 
@@ -2194,7 +2276,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if data == "help":
         await safe_edit(q, HELP_TEXT, reply_markup=InlineKeyboardMarkup(
-            [[btn("🔙 رجوع", PRIMARY, callback_data="main_menu")]]))
+            [[btn("الدعم الفني 💬", PRIMARY, url=SUPPORT_URL)],
+             [btn("🔙 رجوع", PRIMARY, callback_data="main_menu")]]))
         await q.answer()
         return
 
@@ -2565,6 +2648,7 @@ async def main_loop() -> None:
             logger.info("البوت يعمل الآن (polling). المشغّل: %s", operator_id() or "غير محدد")
             asyncio.create_task(delete_flusher(app.bot))
             asyncio.create_task(info_watch_loop(app.bot))
+            asyncio.create_task(refresh_rights_loop(app.bot))
             await app.updater.start_polling(
                 allowed_updates=[
                     "message", "edited_message", "channel_post",
