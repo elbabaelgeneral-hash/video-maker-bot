@@ -112,6 +112,10 @@ def init():
     if not enabled():
         log.info("NSFW: مقفول (NSFW_ON=%s)", os.getenv("NSFW_ON"))
         return False
+    if SVC_URL:
+        # وضع الخدمة: مفيش موديلات محلية على سيرفر الإنتاج (الذاكرة 256MB)
+        log.info("NSFW: شغال عبر الخدمة %s | rss=%.0fMB", SVC_URL, _rss())
+        return True
     main_ok = _session(MAIN) is not None
     if not LAZY_FAST:
         _session(FAST)
