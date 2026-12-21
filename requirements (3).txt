@@ -1,0 +1,6 @@
+python-telegram-bot>=22.8
+psycopg2-binary>=2.9
+telethon>=1.36
+onnxruntime>=1.16
+numpy
+pillow
