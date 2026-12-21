@@ -1314,38 +1314,20 @@ def media_payload(msg):
 
 
 async def send_snapshot_copy(bot, msg, to_chat_id: int) -> bool:
-    """نسخة مبنية من محتوى التحديث نفسه: لو الرسالة اتشالت من القناة قبل النسخ
-    (أو البوت وصل متأخر) المالك لسه بياخد نسخة من النص/الوسائط."""
+    """نسخة نصية فقط — البوت ممنوع يبعت صور/وسائط نهائيًا.
+    (تليجرام بيحظر البوتات اللي بتبعت محتوى إباحي، حتى لو للمالك.)"""
     caption = (getattr(msg, "caption", None) or getattr(msg, "text", None) or "").strip()
-    kind, file_id = media_payload(msg)
-    cap = caption[:1024]
+    kind, _file_id = media_payload(msg)
+    note = caption[:900]
+    if kind:
+        note = (note + "\n\n[مرفق %s — النسخة اتشالت]" % kind).strip()
+    if not note:
+        note = "رسالة فيها %s — النسخة اتشالت" % (kind or "محتوى")
     try:
-        if kind == "photo" and file_id:
-            await bot.send_photo(chat_id=to_chat_id, photo=file_id, caption=cap)
-            return True
-        if kind == "video" and file_id:
-            await bot.send_video(chat_id=to_chat_id, video=file_id, caption=cap)
-            return True
-        if kind == "animation" and file_id:
-            await bot.send_animation(chat_id=to_chat_id, animation=file_id, caption=cap)
-            return True
-        if kind == "audio" and file_id:
-            await bot.send_audio(chat_id=to_chat_id, audio=file_id, caption=cap)
-            return True
-        if kind == "voice" and file_id:
-            await bot.send_voice(chat_id=to_chat_id, voice=file_id, caption=cap)
-            return True
-        if kind == "video_note" and file_id:
-            await bot.send_video_note(chat_id=to_chat_id, video_note=file_id)
-            return True
-        if kind == "document" and file_id:
-            await bot.send_document(chat_id=to_chat_id, document=file_id, caption=cap)
-            return True
-        if caption:
-            await bot.send_message(chat_id=to_chat_id, text=caption[:4096])
-            return True
+        await bot.send_message(chat_id=to_chat_id, text=note[:4096])
+        return True
     except TelegramError as e:
-        logger.warning("فشل إرسال نسخة بديلة للرسالة %s: %s", getattr(msg, "message_id", "?"), e)
+        logger.warning("فشل إرسال نسخة نصية للرسالة %s: %s", getattr(msg, "message_id", "?"), e)
     return False
 
 
