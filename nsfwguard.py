@@ -179,7 +179,7 @@ def scan(path):
 _FAILS = {"n": 0}
 
 
-def _service_failed(bot, msg, owner_id, chat_id, title, uid, err):
+async def _service_failed(bot, msg, owner_id, chat_id, title, uid, err):
     """لو الخدمة فشلت: مسح احتياطي، بس بعد 3 فشل متتالي نوقف المسح ونبلّغ (حماية من مسح كل حاجة)."""
     _FAILS["n"] += 1
     log.warning("خدمة التحليل فشلت (%s) — فشل متتالي %d", err, _FAILS["n"])
