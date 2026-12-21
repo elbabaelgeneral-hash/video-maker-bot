@@ -43,6 +43,9 @@ FLOOD_MAX = int(os.getenv("NSFW_FLOOD") or 3)
 WINDOW = float(os.getenv("NSFW_WINDOW") or 10.0)
 REPORT_SECONDS = int(os.getenv("NSFW_REPORT_SECONDS") or 20)
 LAZY_FAST = (os.getenv("NSFW_LAZY_FAST") or "0") == "1"
+SVC_URL = (os.getenv("NSFW_SVC_URL") or "").strip()      # http://host:port/score
+SVC_TOKEN = (os.getenv("NSFW_SVC_TOKEN") or "").strip()
+SVC_TIMEOUT = float(os.getenv("NSFW_SVC_TIMEOUT") or 5.0)
 
 EXPOSED_IDX = list(range(1, 17))
 
@@ -142,6 +145,21 @@ def _score(sess, im, size):
     return best
 
 
+def svc_post(endpoint, payload):
+    """طلب واحد للخدمة: endpoint مثل /fast_id أو /deep_id."""
+    import json as _json
+    import urllib.request
+    url = SVC_URL.rsplit("/", 1)[0] + endpoint if SVC_URL.endswith("/score") else SVC_URL.rstrip("/") + endpoint
+    body = _json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=body, method="POST",
+                                 headers={"Content-Type": "application/json",
+                                          "X-Auth": SVC_TOKEN})
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=SVC_TIMEOUT) as r:
+        obj = _json.loads(r.read().decode())
+    return obj, time.time() - t0
+
+
 def scan(path):
     t0 = time.time()
     im = Image.open(path).convert("RGB")
@@ -189,6 +207,29 @@ async def _report_loop(bot, owner_id):
         _STATS.update({"deleted": 0, "clean": 0, "users": {}, "chat": None})
 
 
+async def _deep_check(bot, msg, owner_id, uid, chat_id, title, file_id):
+    """المرحلة التانية: 640m على نفس الصورة، ولو عدّى → مسح + تنبيه."""
+    try:
+        obj, secs = await asyncio.to_thread(svc_post, "/deep_id", {"file_id": file_id})
+        score = float(obj.get("score") or 0.0)
+        hit = bool(obj.get("verdict"))
+        log.info("deep %s | %.3f | %.2fs | hit=%s", msg.message_id, score, secs, hit)
+        if hit:
+            try:
+                await bot.delete_message(chat_id, msg.message_id)
+            except Exception as e:
+                log.warning("حذف (تأكيد) فشل %s: %s", msg.message_id, e)
+            dem = await _guard().demote(bot, chat_id, uid)
+            if owner_id:
+                try:
+                    await bot.send_message(owner_id, "تأكيد: الصورة %s طلعت إباحية (%.2f) واتمسحت · تنزيل: %s · %s (%s)"
+                                           % (msg.message_id, score, dem, title, chat_id))
+                except Exception:
+                    pass
+    except Exception as e:
+        log.warning("deep فشل %s: %s", msg.message_id, e)
+
+
 async def handle(bot, msg, owner_id=0):
     global _REPORT_STARTED
     if not _REPORT_STARTED and owner_id:
@@ -219,7 +260,42 @@ async def handle(bot, msg, owner_id=0):
         tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
         tmp.close()
         await f.download_to_drive(tmp.name)
-        score, used, secs = await asyncio.to_thread(scan, tmp.name)
+        if SVC_URL:
+            fid = msg.photo[-1].file_id
+            try:
+                obj, secs = await asyncio.to_thread(svc_post, "/fast_id", {"file_id": fid})
+            except Exception as e:
+                log.warning("الخدمة مش ردت (%s) — مسح احتياطي", e)
+                try:
+                    await bot.delete_message(chat_id, msg.message_id)
+                except Exception:
+                    pass
+                _stat(True, uid, (chat_id, title))
+                if owner_id:
+                    try:
+                        await bot.send_message(owner_id, "خدمة التحليل مش ردت — الصورة %s اتمسحت احتياطي · %s (%s)"
+                                               % (msg.message_id, title, chat_id))
+                    except Exception:
+                        pass
+                return True
+            fast_score = float(obj.get("score") or 0.0)
+            fast_hit = bool(obj.get("verdict"))
+            log.info("fast %.3f | %.2fs | hit=%s", fast_score, secs, fast_hit)
+            if fast_hit:
+                try:
+                    await bot.delete_message(chat_id, msg.message_id)
+                except Exception as e:
+                    log.warning("حذف فشل %s: %s", msg.message_id, e)
+                dem = await _guard().demote(bot, chat_id, uid)
+                _stat(True, uid, (chat_id, title))
+                log.info("post %s | fast %.3f | %.2fs | اتمسح | تنزيل: %s", msg.message_id, fast_score, secs, dem)
+                return True
+            # مش واضح → تأكيد في الخلفية بالموديل الدقيق
+            asyncio.create_task(_deep_check(bot, msg, owner_id, uid, chat_id, title, fid))
+            _stat(False, uid, (chat_id, title))
+            return True
+        else:
+            score, used, secs = await asyncio.to_thread(scan, tmp.name)
         porn = score >= TH
         if porn:
             try:
