@@ -173,6 +173,22 @@ def svc_post(endpoint, payload):
     return obj, time.time() - t0
 
 
+def svc_post_bytes(endpoint, path):
+    """يرسل بايتس الصورة نفسها للخدمة (مش file_id) — الـfile_id مربوط بالبوت اللي استلمه."""
+    import json as _json
+    import urllib.request
+    url = SVC_URL.rsplit("/", 1)[0] + endpoint if SVC_URL.endswith("/score") else SVC_URL.rstrip("/") + endpoint
+    with open(path, "rb") as fh:
+        body = fh.read()
+    req = urllib.request.Request(url, data=body, method="POST",
+                                 headers={"Content-Type": "image/jpeg",
+                                          "X-Auth": SVC_TOKEN})
+    t0 = time.time()
+    with urllib.request.urlopen(req, timeout=SVC_TIMEOUT) as r:
+        obj = _json.loads(r.read().decode())
+    return obj, time.time() - t0
+
+
 def scan(path):
     t0 = time.time()
     im = Image.open(path).convert("RGB")
@@ -261,10 +277,10 @@ async def _report_loop(bot, owner_id):
         _STATS.update({"deleted": 0, "clean": 0, "users": {}, "chat": None})
 
 
-async def _deep_check(bot, msg, owner_id, uid, chat_id, title, file_id):
+async def _deep_check(bot, msg, owner_id, uid, chat_id, title, path):
     """المرحلة التانية: 640m على نفس الصورة، ولو عدّى → مسح + تنبيه."""
     try:
-        obj, secs = await asyncio.to_thread(svc_post, "/deep_id", {"file_id": file_id})
+        obj, secs = await asyncio.to_thread(svc_post_bytes, "/deep_bytes", path)
         score = float(obj.get("score") or 0.0)
         hit = bool(obj.get("verdict"))
         log.info("deep %s | %.3f | %.2fs | hit=%s", msg.message_id, score, secs, hit)
@@ -285,6 +301,12 @@ async def _deep_check(bot, msg, owner_id, uid, chat_id, title, file_id):
                     pass
     except Exception as e:
         log.warning("deep فشل %s: %s", msg.message_id, e)
+    finally:
+        try:
+            if os.path.exists(path):
+                os.unlink(path)
+        except OSError:
+            pass
 
 
 async def handle(bot, msg, owner_id=0):
@@ -324,7 +346,7 @@ async def handle(bot, msg, owner_id=0):
         if SVC_URL:
             fid = _fid
             try:
-                obj, secs = await asyncio.to_thread(svc_post, "/fast_id", {"file_id": fid})
+                obj, secs = await asyncio.to_thread(svc_post_bytes, "/fast_bytes", tmp.name)
             except Exception as e:
                 if _kind in ("video", "animation"):
                     log.warning("%s: الخدمة مش بتقدر تفحصه (%s) — مش بمسح", _kind, e)
@@ -345,7 +367,13 @@ async def handle(bot, msg, owner_id=0):
                 log.info("post %s | fast %.3f | %.2fs | اتمسح | تنزيل: %s", msg.message_id, fast_score, secs, dem)
                 return True
             # مش واضح → تأكيد في الخلفية بالموديل الدقيق
-            asyncio.create_task(_deep_check(bot, msg, owner_id, uid, chat_id, title, fid))
+            _dp = tmp.name + ".deep"
+            try:
+                import shutil as _sh
+                _sh.copyfile(tmp.name, _dp)
+                asyncio.create_task(_deep_check(bot, msg, owner_id, uid, chat_id, title, _dp))
+            except Exception as e:
+                log.warning("deep copy فشل %s: %s", msg.message_id, e)
             _stat(False, uid, (chat_id, title))
             return True
         else:
